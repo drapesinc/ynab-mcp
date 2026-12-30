@@ -4,12 +4,24 @@ import * as ynab from "ynab";
 
 import { createHttpServer, isLoopbackAddress } from "./httpServer.js";
 import { isReadOnly } from "./registry.js";
+import { isSampleMode, TOKEN_HOW_TO } from "./sample/notice.js";
+import { showStarLine, STAR_LINE } from "./starLine.js";
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
+// Sample mode is the stdio server's alone; don't let a request for it serve a real budget here.
+if (isSampleMode()) {
+  console.error("Sample mode (--sample or YNAB_SAMPLE_DATA) is only for the stdio server, ynab-mcp-server; refusing to start");
+  process.exit(1);
+}
+
 const token = process.env.YNAB_API_TOKEN;
 if (!token) {
-  console.error("YNAB_API_TOKEN is not set; refusing to start");
+  console.error(
+    "YNAB_API_TOKEN is not set; refusing to start. " +
+      `Set it to a YNAB Personal Access Token (${TOKEN_HOW_TO}). ` +
+      "To try it without a YNAB account, run the stdio server on made-up sample data instead: npx -y ynab-mcp-server --sample"
+  );
   process.exit(1);
 }
 
@@ -46,6 +58,9 @@ server.listen(port, host, () => {
         "Anyone who can reach this port can change your YNAB plan. Keep it on a private network " +
         "or behind an authenticating proxy, or unset YNAB_READ_ONLY to serve read-only."
     );
+  } else if (showStarLine()) {
+    // Once per start, on stderr; left out after the warning above, so the warning stands alone.
+    console.error(STAR_LINE);
   }
 });
 

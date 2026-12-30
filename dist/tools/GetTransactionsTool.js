@@ -4,18 +4,22 @@ import * as ynab from "ynab";
 import { getErrorMessage } from "./errorUtils.js";
 import { getDecimalDigits, toDollars } from "./money.js";
 import { mapSubtransactions } from "./splits.js";
+import { resolveAccountFilter } from "./accountRefs.js";
+import { ALL_HISTORY_SINCE_DATE } from "./dates.js";
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 export const name = "ynab_get_transactions";
-export const description = "Gets transactions from a plan, optionally between a start and end date and by type (all, uncategorized or unapproved). Filter by at most one of account, category or payee: they cannot be combined, and if several are given only the first in that order is applied. To search, add payee or memo text, an amount range or a direction. Any search option (or untilDate) adds inflow, outflow and net totals over every match; the totals include transfers between accounts, such as credit card payments. totalsOnly returns just the totals (e.g. categoryId with a year's dates and totalsOnly). Without categoryId or payeeId, split transactions are matched leg by leg and the totals count only the matching legs. With categoryId or payeeId, rows are matched as YNAB returns them, so a split's parent row in the payee listing counts at its full amount.";
+export const description = "Gets transactions from a plan, newest first: each row's id, date, amount (in the plan's currency, negative for money going out), memo, cleared and approved state, account, payee, category, flag, transfer and import fields, and split legs; total_available counts every match, beyond limit (default 100). Use it to list, look up or search single transactions; for totals per category or payee use ynab_spending_by_category or ynab_spending_by_payee. Filters: a start and end date, a type (all, uncategorized or unapproved), and at most one of account, category or payee (the account by name, e.g. \"checking\", or by id): they cannot be combined, and if several are given only the first in that order is applied. month (a plan month) cannot be combined with any of them. Pass transactionId to get just that one transaction: it overrides every other filter, which are all ignored, and a missing or deleted transaction is an error. To search, add payee or memo text, an amount range or a direction. Any search option (or untilDate) adds inflow, outflow and net totals over every match; the totals include transfers between accounts, such as credit card payments. totalsOnly returns just the totals (e.g. categoryId with a year's dates and totalsOnly). Without categoryId or payeeId, split transactions are matched leg by leg and the totals count only the matching legs. With categoryId or payeeId, rows are matched as YNAB returns them, so a split's parent row in the payee listing counts at its full amount.";
 export const inputSchema = {
     planId: z.string().optional().describe("The plan ID (optional, defaults to YNAB_PLAN_ID; budgetId is a deprecated alias)"),
     budgetId: z.string().optional().describe("Deprecated alias of planId (still accepted)"),
-    sinceDate: isoDate.optional().describe("Only return transactions on or after this date (ISO format: 2024-01-01)"),
+    sinceDate: isoDate.optional().describe("Only return transactions on or after this date (ISO format: 2024-01-01). Without it, the plan's whole history is searched."),
     untilDate: isoDate.optional().describe("Only return transactions on or before this date (ISO format: 2024-12-31)"),
+    month: z.string().regex(/^(current|\d{4}-\d{2}-01)$/).optional().describe("Only return transactions in this plan month: the first day of the month (e.g. 2024-03-01) or 'current'. Cannot be combined with accountId, categoryId or payeeId; can be combined with sinceDate/untilDate."),
     type: z.enum(["all", "uncategorized", "unapproved"]).optional().describe("Filter by transaction type. Defaults to 'all'."),
-    accountId: z.string().optional().describe("Filter to only transactions in this account"),
+    accountId: z.string().optional().describe("Filter to only transactions in this account: its name (e.g. \"checking\", matched loosely like the write tools' accountName) or its id. An id always wins; a name that matches two accounts equally is an error naming them, and an unknown name is an error listing the accounts."),
     categoryId: z.string().optional().describe("Filter to only transactions in this category"),
     payeeId: z.string().optional().describe("Filter to only transactions with this payee"),
+    transactionId: z.string().optional().describe("Return only this transaction. Overrides every other filter (accountId, categoryId, payeeId, month, sinceDate, untilDate, type, search options, limit), which are ignored."),
     payeeContains: z.string().min(1).optional().describe("Only transactions whose payee name contains this text (case-insensitive)"),
     memoContains: z.string().min(1).optional().describe("Only transactions whose memo contains this text (case-insensitive)"),
     minAmount: z.number().nonnegative().optional().describe("Smallest amount to include, ignoring sign, in currency units (e.g. 25.50)"),
@@ -84,9 +88,59 @@ function matchingLegAmounts(txn, filters) {
         }));
     return legs.filter((leg) => legMatches(leg, filters)).map((leg) => leg.amount);
 }
+function mapTransaction(txn, decimalDigits) {
+    return {
+        id: txn.id,
+        date: txn.date,
+        amount: toDollars(txn.amount, decimalDigits),
+        memo: txn.memo,
+        approved: txn.approved,
+        cleared: txn.cleared,
+        account_id: txn.account_id,
+        account_name: txn.account_name,
+        payee_id: txn.payee_id,
+        payee_name: txn.payee_name,
+        category_id: txn.category_id,
+        category_name: txn.category_name,
+        flag_color: txn.flag_color,
+        transfer_account_id: txn.transfer_account_id,
+        transfer_transaction_id: txn.transfer_transaction_id,
+        matched_transaction_id: txn.matched_transaction_id,
+        import_id: txn.import_id,
+        // The payee as imported: YNAB's cleaned-up name and the bank's raw text.
+        import_payee_name: txn.import_payee_name,
+        import_payee_name_original: txn.import_payee_name_original,
+        // A split leg listed as its own row; the id ties it back to the whole transaction.
+        ...(txn.type === "subtransaction" ? { parent_transaction_id: txn.parent_transaction_id } : {}),
+        // Present only on splits, whose parent row is categorised "Split".
+        subtransactions: mapSubtransactions(txn.subtransactions, decimalDigits),
+    };
+}
 export async function execute(input, api) {
     try {
         const budgetId = resolvePlanId(input);
+        if (input.transactionId) {
+            const [response, decimalDigits] = await Promise.all([
+                api.transactions.getTransactionById(budgetId, input.transactionId).catch((error) => {
+                    // YNAB answers an unknown id with a bare 404; name the id the caller asked for.
+                    if (error?.error?.id === "404") {
+                        throw new Error(`Transaction not found: ${input.transactionId}`);
+                    }
+                    throw error;
+                }),
+                getDecimalDigits(api, budgetId),
+            ]);
+            const txn = response.data.transaction;
+            if (!txn || txn.deleted)
+                throw new Error(`Transaction not found: ${input.transactionId}`);
+            const row = mapTransaction(txn, decimalDigits);
+            return {
+                content: [{
+                        type: "text",
+                        text: JSON.stringify({ transactions: [row], transaction_count: 1, total_available: 1 }, null, 2),
+                    }],
+            };
+        }
         const limit = input.limit || 100;
         if (input.minAmount !== undefined && input.maxAmount !== undefined && input.minAmount > input.maxAmount) {
             throw new Error("minAmount is larger than maxAmount");
@@ -96,21 +150,37 @@ export async function execute(input, api) {
         }
         const decimalDigitsLookup = getDecimalDigits(api, budgetId);
         let rawTransactions;
+        // Set when accountId was a name, to show which account it was taken to mean.
+        let accountMatch;
+        if (input.month !== undefined && (input.accountId || input.categoryId || input.payeeId)) {
+            throw new Error("month cannot be combined with accountId, categoryId, or payeeId");
+        }
+        // YNAB's spec says a missing since_date means one year ago on the plan, account,
+        // category and payee lists, which would cut off older searches and totals, so a
+        // call without sinceDate asks for all history (on the month list too, to be safe).
+        const sinceDate = input.sinceDate ?? ALL_HISTORY_SINCE_DATE;
         // Use the appropriate API method based on filters
-        if (input.accountId) {
-            const response = await api.transactions.getTransactionsByAccount(budgetId, input.accountId, input.sinceDate, input.untilDate, mapTransactionType(input.type));
+        if (input.month) {
+            const response = await api.transactions.getTransactionsByMonth(budgetId, input.month, sinceDate, input.untilDate, mapTransactionType(input.type));
+            rawTransactions = response.data.transactions;
+        }
+        else if (input.accountId) {
+            const account = await resolveAccountFilter(input.accountId, budgetId, api);
+            if (account.matchedName)
+                accountMatch = { input: input.accountId, account: account.matchedName };
+            const response = await api.transactions.getTransactionsByAccount(budgetId, account.id, sinceDate, input.untilDate, mapTransactionType(input.type));
             rawTransactions = response.data.transactions;
         }
         else if (input.categoryId) {
-            const response = await api.transactions.getTransactionsByCategory(budgetId, input.categoryId, input.sinceDate, input.untilDate, mapTransactionType(input.type));
+            const response = await api.transactions.getTransactionsByCategory(budgetId, input.categoryId, sinceDate, input.untilDate, mapTransactionType(input.type));
             rawTransactions = response.data.transactions;
         }
         else if (input.payeeId) {
-            const response = await api.transactions.getTransactionsByPayee(budgetId, input.payeeId, input.sinceDate, input.untilDate, mapTransactionType(input.type));
+            const response = await api.transactions.getTransactionsByPayee(budgetId, input.payeeId, sinceDate, input.untilDate, mapTransactionType(input.type));
             rawTransactions = response.data.transactions;
         }
         else {
-            const response = await api.transactions.getTransactions(budgetId, input.sinceDate, input.untilDate, mapTransactionType(input.type));
+            const response = await api.transactions.getTransactions(budgetId, sinceDate, input.untilDate, mapTransactionType(input.type));
             rawTransactions = response.data.transactions;
         }
         const decimalDigits = await decimalDigitsLookup;
@@ -155,7 +225,7 @@ export async function execute(input, api) {
             return {
                 content: [{
                         type: "text",
-                        text: JSON.stringify({ totals }, null, 2),
+                        text: JSON.stringify({ ...(accountMatch ? { account_match: accountMatch } : {}), totals }, null, 2),
                     }],
             };
         }
@@ -164,33 +234,12 @@ export async function execute(input, api) {
         const transactions = [...matches]
             .sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1))
             .slice(0, limit)
-            .map((txn) => ({
-            id: txn.id,
-            date: txn.date,
-            amount: toDollars(txn.amount, decimalDigits),
-            memo: txn.memo,
-            approved: txn.approved,
-            cleared: txn.cleared,
-            account_name: txn.account_name,
-            payee_name: txn.payee_name,
-            category_name: txn.category_name,
-            flag_color: txn.flag_color,
-            transfer_account_id: txn.transfer_account_id,
-            transfer_transaction_id: txn.transfer_transaction_id,
-            matched_transaction_id: txn.matched_transaction_id,
-            import_id: txn.import_id,
-            // The payee as imported: YNAB's cleaned-up name and the bank's raw text.
-            import_payee_name: txn.import_payee_name,
-            import_payee_name_original: txn.import_payee_name_original,
-            // A split leg listed as its own row; the id ties it back to the whole transaction.
-            ...(txn.type === "subtransaction" ? { parent_transaction_id: txn.parent_transaction_id } : {}),
-            // Present only on splits, whose parent row is categorised "Split".
-            subtransactions: mapSubtransactions(txn.subtransactions, decimalDigits),
-        }));
+            .map((txn) => mapTransaction(txn, decimalDigits));
         return {
             content: [{
                     type: "text",
                     text: JSON.stringify({
+                        ...(accountMatch ? { account_match: accountMatch } : {}),
                         transactions,
                         transaction_count: transactions.length,
                         total_available: matches.length,

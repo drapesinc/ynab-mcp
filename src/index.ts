@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import * as ynab from "ynab";
@@ -6,34 +7,85 @@ import * as ynab from "ynab";
 import { isReadOnly, registerAll, registerTools, tools } from "./registry.js";
 import * as SuggestCategoriesTool from "./tools/SuggestCategoriesTool.js";
 import { loadProfiles, withProfiles } from "./profiles.js";
+import { registerPrompts } from "./prompts.js";
+import { isSampleMode, MISSING_TOKEN_MESSAGE, SAMPLE_INSTRUCTIONS } from "./sample/notice.js";
+import { SAMPLE_TOKEN, SampleYnabApi } from "./sample/sampleApi.js";
+import { SAMPLE_PLAN_ID } from "./sample/constants.js";
+import { addSampleNoticeToToolErrors } from "./sample/transport.js";
+import { cliAction, unknownFlags, usage } from "./cli.js";
+import { showStarLine, STAR_LINE } from "./starLine.js";
 
-const server = new McpServer({
-  name: "ynab-mcp-server",
-  version: "0.11.0",
-});
+const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+const args = process.argv.slice(2);
+const action = cliAction(args);
 
-const readOnly = isReadOnly(process.env.YNAB_READ_ONLY);
+// --help and --version answer and end here; every other launch is an MCP client's and starts the server.
+if (action === "help") process.stdout.write(usage(version));
+else if (action === "version") process.stdout.write(`${version}\n`);
+else serve();
 
-// Fork addition: YNAB_PROFILES gives each tool a `profile` argument (see src/profiles.ts).
-// Without it the server runs exactly as upstream, on YNAB_API_TOKEN.
-const profiles = loadProfiles();
-if (profiles) {
-  const selected = tools.filter((tool) =>
-    !tool.requiresAiCategorization || SuggestCategoriesTool.isCategorySuggestionEnabled()
+function serve() {
+  for (const flag of unknownFlags(args)) {
+    console.error(`Unknown option ${flag}, ignored (ynab-mcp-server --help lists the options)`);
+  }
+
+  // Sample mode (--sample or YNAB_SAMPLE_DATA=true) answers from a made-up plan:
+  // no token is needed, one that is set is ignored, and YNAB is never called.
+  const sampleData = isSampleMode();
+  if (sampleData) {
+    // Tools fall back to YNAB_PLAN_ID; point it at the sample plan, whatever was configured.
+    process.env.YNAB_PLAN_ID = SAMPLE_PLAN_ID;
+    // A real token is dropped, and a placeholder satisfies tools that check one is set.
+    process.env.YNAB_API_TOKEN = SAMPLE_TOKEN;
+  }
+
+  const server = new McpServer(
+    {
+      name: "ynab-mcp-server",
+      version,
+    },
+    sampleData ? { instructions: SAMPLE_INSTRUCTIONS } : undefined,
   );
-  registerTools(server, new ynab.API(""), withProfiles(selected, profiles), { readOnly });
-  console.error(`YNAB MCP: profiles ${profiles.list.map((p) => p.name).join(", ")} (default ${profiles.defaultProfile})`);
-} else {
-  const api = new ynab.API(process.env.YNAB_API_TOKEN || "");
-  registerAll(server, api, { readOnly });
+
+  // Fork addition: YNAB_PROFILES gives each tool a `profile` argument (see src/profiles.ts).
+  // Without it the server runs exactly as upstream, on YNAB_API_TOKEN. Sample mode uses no token at all.
+  const profiles = sampleData ? null : loadProfiles();
+
+  // Initialize YNAB API
+  const api = sampleData ? new SampleYnabApi() : new ynab.API(process.env.YNAB_API_TOKEN || "");
+
+  // Sample mode lists the write tools too, so people trying it can see what the
+  // server offers; each one refuses (see registerTools), and YNAB_READ_ONLY is moot.
+  const readOnly = !sampleData && isReadOnly(process.env.YNAB_READ_ONLY);
+  // With no token every tool would fail; each says so and points to --sample instead of calling YNAB.
+  const missingToken = !sampleData && !profiles && !process.env.YNAB_API_TOKEN?.trim();
+  if (profiles) {
+    const selected = tools.filter((tool) =>
+      !tool.requiresAiCategorization || SuggestCategoriesTool.isCategorySuggestionEnabled()
+    );
+    registerTools(server, api, withProfiles(selected, profiles), { readOnly });
+    console.error(`YNAB MCP: profiles ${profiles.list.map((p) => p.name).join(", ")} (default ${profiles.defaultProfile})`);
+  } else {
+    registerAll(server, api, { readOnly, sampleData, missingTokenError: missingToken ? MISSING_TOKEN_MESSAGE : undefined });
+  }
+  registerPrompts(server);
+
+  // Start the server
+  async function main() {
+    const stdio = new StdioServerTransport();
+    // In sample mode, errors the SDK gives before a tool runs (malformed inputs) say the data is made up too.
+    const transport = sampleData ? addSampleNoticeToToolErrors(stdio) : stdio;
+    await server.connect(transport);
+
+    if (sampleData) {
+      console.error("YNAB MCP server running on stdio with made-up sample data (no YNAB account used; read-only)");
+    } else {
+      console.error(`YNAB MCP server running on stdio${readOnly ? " (read-only)" : ""}`);
+      if (missingToken) console.error(MISSING_TOKEN_MESSAGE);
+    }
+    // Once per start, on stderr; left out while the token is missing, so that message stands alone.
+    if (!missingToken && showStarLine()) console.error(STAR_LINE);
+  }
+
+  main().catch(console.error);
 }
-
-// Start the server
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-
-  console.error(`YNAB MCP server running on stdio${readOnly ? " (read-only)" : ""}`);
-}
-
-main().catch(console.error);

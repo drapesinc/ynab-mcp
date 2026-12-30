@@ -1,53 +1,81 @@
 import { toDollars } from "./money.js";
-const UNCATEGORIZED = "Uncategorized";
+export const UNCATEGORIZED = "Uncategorized";
 const UNKNOWN_PAYEE = "Unknown payee";
 /**
- * Flattens transactions into individual outflows within [sinceDate, untilDate],
- * dropping deleted rows, transfers, and anything that is money coming in.
+ * YNAB's built-in payees for its own balance entries and corrections, which the
+ * API exposes only by name. Their transactions are neither spending nor income.
  */
-export function collectSpending(transactions, untilDate, decimalDigits) {
-    const entries = [];
+export const BALANCE_ADJUSTMENT_PAYEE_NAMES = new Set([
+    "Starting Balance",
+    "Manual Balance Adjustment",
+    "Reconciliation Balance Adjustment",
+]);
+/**
+ * Flattens transactions into lines up to untilDate, dropping deleted rows and
+ * deleted split parts. A split's own amount duplicates its parts, so only the
+ * parts are kept; a split whose parts are all deleted counts as a plain transaction.
+ */
+export function flattenTransactions(transactions, untilDate) {
+    const lines = [];
     for (const transaction of transactions) {
         if (transaction.deleted)
             continue;
         if (untilDate && transaction.date > untilDate)
             continue;
         const payeeName = transaction.payee_name || UNKNOWN_PAYEE;
+        const common = {
+            transactionId: transaction.id,
+            date: transaction.date,
+            transactionPayeeName: transaction.payee_name ?? null,
+            accountId: transaction.account_id,
+        };
         const subtransactions = (transaction.subtransactions ?? []).filter((sub) => !sub.deleted);
         if (subtransactions.length > 0) {
-            // A split's own amount duplicates its children, so only the children count.
             for (const sub of subtransactions) {
-                if (sub.transfer_account_id)
-                    continue;
-                if (sub.amount >= 0)
-                    continue;
-                entries.push({
-                    date: transaction.date,
-                    amount: toDollars(-sub.amount, decimalDigits),
-                    amountMilliunits: -sub.amount,
+                lines.push({
+                    ...common,
+                    amountMilliunits: sub.amount,
                     categoryId: sub.category_id ?? null,
                     categoryName: sub.category_name || UNCATEGORIZED,
                     payeeName: sub.payee_name || payeeName,
                     hasPayee: Boolean(sub.payee_name || transaction.payee_name),
+                    transferAccountId: sub.transfer_account_id ?? null,
                 });
             }
             continue;
         }
-        if (transaction.transfer_account_id)
-            continue;
-        if (transaction.amount >= 0)
-            continue;
-        entries.push({
-            date: transaction.date,
-            amount: toDollars(-transaction.amount, decimalDigits),
-            amountMilliunits: -transaction.amount,
+        lines.push({
+            ...common,
+            amountMilliunits: transaction.amount,
             categoryId: transaction.category_id ?? null,
             categoryName: transaction.category_name || UNCATEGORIZED,
             payeeName,
             hasPayee: Boolean(transaction.payee_name),
+            transferAccountId: transaction.transfer_account_id ?? null,
         });
     }
-    return entries;
+    return lines;
+}
+/**
+ * Flattens transactions into individual outflows within [sinceDate, untilDate],
+ * dropping deleted rows, transfers, starting balances and balance adjustments,
+ * and anything that is money coming in.
+ */
+export function collectSpending(transactions, untilDate, decimalDigits) {
+    return flattenTransactions(transactions, untilDate)
+        .filter((line) => !line.transferAccountId &&
+        line.amountMilliunits < 0 &&
+        !(line.transactionPayeeName !== null && BALANCE_ADJUSTMENT_PAYEE_NAMES.has(line.transactionPayeeName)))
+        .map((line) => ({
+        date: line.date,
+        amount: toDollars(-line.amountMilliunits, decimalDigits),
+        amountMilliunits: -line.amountMilliunits,
+        categoryId: line.categoryId,
+        categoryName: line.categoryName,
+        payeeName: line.payeeName,
+        hasPayee: line.hasPayee,
+        accountId: line.accountId,
+    }));
 }
 /**
  * Totals entries by some key, largest spend first. Given a monthly window,

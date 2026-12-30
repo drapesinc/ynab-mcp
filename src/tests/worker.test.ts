@@ -89,7 +89,7 @@ describe("worker MCP handler", () => {
     const result = await readResult(response);
     expect(result.result.serverInfo).toEqual({
       name: "ynab-mcp-server",
-      version: "0.11.0",
+      version: "0.13.2",
     });
   });
 
@@ -185,6 +185,11 @@ describe("worker MCP handler", () => {
     expect(names).not.toContain("ynab_budget_summary");
     expect(names).not.toContain("ynab_create_transaction");
     expect(names).not.toContain("ynab_delete_transaction");
+    for (const removed of ["ynab_get_account", "ynab_get_payee", "ynab_get_payee_location", "ynab_list_payee_locations"]) {
+      expect(names).not.toContain(removed);
+    }
+    expect(names).not.toContain("ynab_update_payee");
+    expect(names).not.toContain("ynab_reconcile_account");
   });
 
   it.each([undefined, "", "TRUE", " true ", "no"])("hides write tools when YNAB_READ_ONLY is %j", async (value) => {

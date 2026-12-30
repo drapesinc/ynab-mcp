@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { toDollars, toMilliunits } from "./money.js";
 import { resolveName } from "./match.js";
+import { CREDIT_CARD_PAYMENTS_GROUP } from "./categoryGroups.js";
 /**
  * Maps the legs of a split transaction for output.
  *
@@ -30,13 +31,32 @@ export const subtransactionsSchema = z.array(z.object({
     payee_name: z.string().nullish().describe("A payee for this split, if different from the transaction's (optional)"),
     memo: z.string().nullish().describe("A memo for this split (optional)"),
 })).min(2);
-/** Visible, non-deleted categories: the set that category names may match. */
+/**
+ * Visible, non-deleted categories: the set that category names may match.
+ * Each carries its group's name, so callers can tell a credit card payment category.
+ */
 export async function loadCategories(planId, api) {
     const response = await api.categories.getCategories(planId);
     return response.data.category_groups
         .filter((group) => !group.deleted && !group.hidden)
-        .flatMap((group) => group.categories)
+        .flatMap((group) => group.categories.map((category) => ({ ...category, category_group_name: group.name })))
         .filter((category) => !category.deleted && !category.hidden);
+}
+/**
+ * Refuses a credit card payment category for a transaction or a split. YNAB's
+ * API spec says these "are not permitted and will be ignored if supplied": the
+ * transaction is saved uncategorized while the tool would report the category.
+ */
+export function assertTransactionCategory(category) {
+    if (isCreditCardPaymentCategory(category)) {
+        throw new Error(`"${category.name}" is a credit card payment category, which YNAB does not allow on a transaction (it would be saved uncategorized). ` +
+            "To pay the card, record a transfer to the card account instead (its transfer_payee_id from ynab_list_accounts as payeeId; it needs no category); " +
+            "to set money aside for the payment, assign to the category with ynab_update_category_budget.");
+    }
+}
+/** Whether a category is one of YNAB's credit card payment categories. */
+export function isCreditCardPaymentCategory(category) {
+    return category.category_group_name === CREDIT_CARD_PAYMENTS_GROUP;
 }
 /**
  * Converts split input into what the API expects, resolving category names.
@@ -54,6 +74,10 @@ export async function buildSubtransactions(splits, totalMilliunits, planId, api)
         ? await loadCategories(planId, api)
         : [];
     const matched = splits.map((split) => split.category_name ? resolveName(split.category_name, categories, "category") : undefined);
+    for (const category of matched) {
+        if (category)
+            assertTransactionCategory(category);
+    }
     return {
         subtransactions: splits.map((split, i) => ({
             amount: amounts[i],

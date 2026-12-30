@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getErrorMessage } from "./errorUtils.js";
 import { getDecimalDigits, toDollars } from "./money.js";
 export const name = "ynab_list_accounts";
-export const description = "Lists all accounts in a plan. Useful for finding account IDs when creating transactions.";
+export const description = "Lists all accounts in a plan (closed ones only with includeClosedAccounts) with id, name, type, on_budget, balance, cleared and uncleared balance, note, direct-import status and when each was last reconciled. Amounts are in the plan's currency, not milliunits. Use it for account balances, or to find the account id or name that ynab_get_transactions, ynab_list_scheduled_transactions and ynab_balance_forecast take as a filter; for category balances use ynab_list_categories, and for a month's overview ynab_plan_summary.";
 export const inputSchema = {
     planId: z.string().optional().describe("The plan ID (optional, defaults to YNAB_PLAN_ID; budgetId is a deprecated alias)"),
     budgetId: z.string().optional().describe("Deprecated alias of planId (still accepted)"),
@@ -31,6 +31,10 @@ export async function execute(input, api) {
             cleared_balance: toDollars(account.cleared_balance, decimalDigits),
             uncleared_balance: toDollars(account.uncleared_balance, decimalDigits),
             transfer_payee_id: account.transfer_payee_id,
+            note: account.note ?? null,
+            last_reconciled_at: account.last_reconciled_at ?? null,
+            direct_import_linked: account.direct_import_linked ?? null,
+            direct_import_in_error: account.direct_import_in_error ?? null,
         }));
         return {
             content: [{

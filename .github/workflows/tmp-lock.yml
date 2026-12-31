@@ -13,8 +13,14 @@ jobs:
         with: { node-version: 22 }
       - run: |
           set +e
-          npm update ws miniflare wrangler --package-lock-only --ignore-scripts
-          npm ls ws miniflare wrangler vite hono; git diff --stat; npm audit
-          npm ci && npm run test:run 2>&1 | tail -6 && npm run typecheck && npx wrangler deploy --dry-run 2>&1 | tail -5
+          npm install --package-lock-only --ignore-scripts
+          npm update ws semver --package-lock-only --ignore-scripts
+          npm ls ws semver miniflare wrangler vite hono; git diff --stat; npm audit
+          npm ci && npm run test:run 2>&1 | tail -6 && npm run typecheck
+          for c in $(git ls-files | grep -i 'wrangler.*\(toml\|json\|jsonc\)$'); do
+            npx wrangler deploy --dry-run -c "$c" 2>&1 | tail -8
+            (timeout 25 npx wrangler dev --local --port 8799 -c "$c" > /tmp/dev.log 2>&1 &) ; sleep 15
+            curl -s -o /dev/null -w "local worker answered %{http_code}\n" http://127.0.0.1:8799/ ; tail -5 /tmp/dev.log
+          done
           git config user.name Claude; git config user.email noreply@anthropic.com
-          git add package-lock.json; git commit -qm "lock" ; git push
+          git add package-lock.json; git commit -qm "Lock file for ws and semver" ; git push

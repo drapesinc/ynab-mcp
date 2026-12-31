@@ -5,6 +5,14 @@ import * as GetTransactionsTool from '../tools/GetTransactionsTool';
 
 vi.mock('ynab');
 
+const ACCOUNT_UUID = '0f7d1a52-3b9e-4c55-9a43-6a2be0f1c001';
+const TEST_ACCOUNTS = [
+  { id: 'account-1', name: 'Ally Checking', closed: false, deleted: false },
+  { id: 'id-1', name: 'Chase Checking', closed: false, deleted: false },
+  { id: 'acct', name: 'Savings', closed: false, deleted: false },
+  { id: ACCOUNT_UUID, name: 'Visa', closed: false, deleted: false },
+];
+
 describe('GetTransactionsTool', () => {
   let mockApi: {
     transactions: {
@@ -15,6 +23,7 @@ describe('GetTransactionsTool', () => {
       getTransactionsByMonth: Mock;
       getTransactionById: Mock;
     };
+    accounts: { getAccounts: Mock };
   };
 
   beforeEach(() => {
@@ -29,6 +38,8 @@ describe('GetTransactionsTool', () => {
         getTransactionsByMonth: vi.fn(),
         getTransactionById: vi.fn(),
       },
+      // These tests use short ids, which are looked up among the accounts; a real YNAB id is not.
+      accounts: { getAccounts: vi.fn().mockResolvedValue({ data: { accounts: TEST_ACCOUNTS } }) },
     };
 
     (ynab.API as any).mockImplementation(() => mockApi);
@@ -185,7 +196,7 @@ describe('GetTransactionsTool', () => {
 
       expect(mockApi.transactions.getTransactions).toHaveBeenCalledWith(
         'test-budget-id',
-        undefined,
+        '1970-01-01',
         undefined,
         undefined
       );
@@ -227,7 +238,7 @@ describe('GetTransactionsTool', () => {
       expect(mockApi.transactions.getTransactionsByAccount).toHaveBeenCalledWith(
         'test-budget-id',
         'account-1',
-        undefined,
+        '1970-01-01',
         undefined,
         ynab.GetTransactionsByAccountTypeEnum.Unapproved
       );
@@ -250,7 +261,7 @@ describe('GetTransactionsTool', () => {
       expect(mockApi.transactions.getTransactionsByCategory).toHaveBeenCalledWith(
         'test-budget-id',
         'category-1',
-        undefined,
+        '1970-01-01',
         undefined,
         ynab.GetTransactionsByCategoryTypeEnum.Uncategorized
       );
@@ -273,7 +284,7 @@ describe('GetTransactionsTool', () => {
       expect(mockApi.transactions.getTransactionsByPayee).toHaveBeenCalledWith(
         'test-budget-id',
         'payee-1',
-        undefined,
+        '1970-01-01',
         undefined,
         ynab.GetTransactionsByPayeeTypeEnum.Unapproved
       );
@@ -315,7 +326,7 @@ describe('GetTransactionsTool', () => {
 
       expect(mockApi.transactions.getTransactions).toHaveBeenCalledWith(
         'test-budget-id',
-        undefined,
+        '1970-01-01',
         undefined,
         ynab.GetTransactionsTypeEnum.Unapproved
       );
@@ -336,7 +347,7 @@ describe('GetTransactionsTool', () => {
 
       expect(mockApi.transactions.getTransactions).toHaveBeenCalledWith(
         'test-budget-id',
-        undefined,
+        '1970-01-01',
         undefined,
         ynab.GetTransactionsTypeEnum.Uncategorized
       );
@@ -511,8 +522,22 @@ describe('GetTransactionsTool', () => {
       expect(mockApi.transactions[method]).toHaveBeenCalledWith(
         'test-budget-id',
         'id-1',
-        undefined,
+        '1970-01-01',
         '2024-01-31',
+        undefined
+      );
+    });
+
+    it('asks for all history on a plan month too when no sinceDate is given', async () => {
+      mockApi.transactions.getTransactionsByMonth.mockResolvedValue({ data: { transactions: [] } });
+
+      await GetTransactionsTool.execute({ month: '2024-03-01' }, mockApi as any);
+
+      expect(mockApi.transactions.getTransactionsByMonth).toHaveBeenCalledWith(
+        'test-budget-id',
+        '2024-03-01',
+        '1970-01-01',
+        undefined,
         undefined
       );
     });
@@ -550,6 +575,7 @@ describe('GetTransactionsTool', () => {
         for (const method of Object.values(mockApi.transactions)) {
           expect(method).not.toHaveBeenCalled();
         }
+        expect(mockApi.accounts.getAccounts).not.toHaveBeenCalled();
       }
     );
 
@@ -657,6 +683,52 @@ describe('GetTransactionsTool', () => {
     });
   });
 
+  describe('accountId given as a name', () => {
+    beforeEach(() => {
+      mockApi.transactions.getTransactionsByAccount.mockResolvedValue({ data: { transactions: [] } });
+    });
+
+    it('passes an id-shaped accountId straight through, without reading the accounts', async () => {
+      await GetTransactionsTool.execute({ accountId: ACCOUNT_UUID }, mockApi as any);
+
+      expect(mockApi.accounts.getAccounts).not.toHaveBeenCalled();
+      expect(mockApi.transactions.getTransactionsByAccount).toHaveBeenCalledWith('test-budget-id', ACCOUNT_UUID, '1970-01-01', undefined, undefined);
+    });
+
+    it('lists the account a name matches, and says which account it took', async () => {
+      const result = await GetTransactionsTool.execute({ accountId: '  ALLY checking ' }, mockApi as any);
+
+      expect(mockApi.transactions.getTransactionsByAccount).toHaveBeenCalledWith('test-budget-id', 'account-1', '1970-01-01', undefined, undefined);
+      expect(JSON.parse(result.content[0].text).account_match).toEqual({ input: '  ALLY checking ', account: 'Ally Checking' });
+    });
+
+    it('says which account a name matched in a totals-only answer too', async () => {
+      const result = await GetTransactionsTool.execute({ accountId: 'savings', totalsOnly: true, direction: 'outflow' }, mockApi as any);
+
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        account_match: { input: 'savings', account: 'Savings' },
+        totals: { count: 0, inflow: 0, outflow: 0, net: 0 },
+      });
+    });
+
+    it('refuses an ambiguous name, naming the candidates, without listing anything', async () => {
+      const result = await GetTransactionsTool.execute({ accountId: 'checking' }, mockApi as any);
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.success).toBe(false);
+      expect(response.error).toContain('Ally Checking, Chase Checking');
+      expect(mockApi.transactions.getTransactionsByAccount).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unknown name, listing the accounts', async () => {
+      const result = await GetTransactionsTool.execute({ accountId: 'brokerage' }, mockApi as any);
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.error).toBe('No account matching "brokerage". Accounts in this plan: Ally Checking, Chase Checking, Savings, Visa.');
+      expect(mockApi.transactions.getTransactionsByAccount).not.toHaveBeenCalled();
+    });
+  });
+
   describe('tool configuration', () => {
     it('should have correct name and description', () => {
       expect(GetTransactionsTool.name).toBe('ynab_get_transactions');
@@ -735,6 +807,7 @@ describe('GetTransactionsTool search', () => {
       getTransactionsByPayee: Mock;
     };
     plans: { getPlanSettingsById: Mock };
+    accounts: { getAccounts: Mock };
   };
 
   const run = async (input: Record<string, unknown>) => {
@@ -755,6 +828,7 @@ describe('GetTransactionsTool search', () => {
       plans: {
         getPlanSettingsById: vi.fn().mockResolvedValue({ data: { settings: { currency_format: { decimal_digits: 2 } } } }),
       },
+      accounts: { getAccounts: vi.fn().mockResolvedValue({ data: { accounts: TEST_ACCOUNTS } }) },
     };
   });
 
@@ -804,9 +878,9 @@ describe('GetTransactionsTool search', () => {
     await run({ accountId: 'acct', untilDate: '2026-12-31' });
     await run({ categoryId: 'cat', untilDate: '2026-12-31' });
     await run({ payeeId: 'payee', untilDate: '2026-12-31' });
-    expect(mockApi.transactions.getTransactionsByAccount).toHaveBeenCalledWith('test-budget-id', 'acct', undefined, '2026-12-31', undefined);
-    expect(mockApi.transactions.getTransactionsByCategory).toHaveBeenCalledWith('test-budget-id', 'cat', undefined, '2026-12-31', undefined);
-    expect(mockApi.transactions.getTransactionsByPayee).toHaveBeenCalledWith('test-budget-id', 'payee', undefined, '2026-12-31', undefined);
+    expect(mockApi.transactions.getTransactionsByAccount).toHaveBeenCalledWith('test-budget-id', 'acct', '1970-01-01', '2026-12-31', undefined);
+    expect(mockApi.transactions.getTransactionsByCategory).toHaveBeenCalledWith('test-budget-id', 'cat', '1970-01-01', '2026-12-31', undefined);
+    expect(mockApi.transactions.getTransactionsByPayee).toHaveBeenCalledWith('test-budget-id', 'payee', '1970-01-01', '2026-12-31', undefined);
   });
 
   it('should match payee text case-insensitively', async () => {

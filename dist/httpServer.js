@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { registerAll } from "./registry.js";
+import { registerPrompts } from "./prompts.js";
 // Tool calls are small JSON-RPC messages; refuse anything far larger.
 export const MAX_BODY_BYTES = 1024 * 1024;
 // Host header hostnames accepted while listening on a loopback address.
@@ -158,6 +159,7 @@ export function createHttpServer(options) {
         }
         const server = new McpServer({ name: "ynab-mcp-server", version });
         registerAll(server, api, { readOnly });
+        registerPrompts(server);
         const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
             enableJsonResponse: true,

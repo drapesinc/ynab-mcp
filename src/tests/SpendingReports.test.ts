@@ -154,6 +154,49 @@ describe('spending reports', () => {
     });
   });
 
+  describe('starting balances and balance adjustments', () => {
+    // YNAB's own balance entries: a credit card's opening debt and the
+    // differences reconciliation writes off are neither spending nor income.
+    const balanceEntries = [
+      {
+        id: 'b1', date: '2024-03-01', amount: -1500000, deleted: false,
+        category_id: 'c-rta', category_name: 'Inflow: Ready to Assign', payee_name: 'Starting Balance',
+        transfer_account_id: null, subtransactions: [],
+      },
+      {
+        id: 'b2', date: '2024-03-08', amount: -3210, deleted: false,
+        category_id: 'c-rta', category_name: 'Inflow: Ready to Assign', payee_name: 'Reconciliation Balance Adjustment',
+        transfer_account_id: null, subtransactions: [],
+      },
+      {
+        id: 'b3', date: '2024-03-09', amount: -1000, deleted: false,
+        category_id: null, category_name: null, payee_name: 'Manual Balance Adjustment',
+        transfer_account_id: null, subtransactions: [],
+      },
+    ];
+
+    beforeEach(() => {
+      mockApi.transactions.getTransactions.mockResolvedValue({ data: { transactions: [...transactions, ...balanceEntries] } });
+    });
+
+    it('are left out of spending by category', async () => {
+      const response = JSON.parse((await SpendingByCategoryTool.execute({ sinceDate: '2024-03-01' }, mockApi as any)).content[0].text);
+
+      expect(response.categories.map((c: any) => c.name)).toEqual(['Groceries', 'Dining Out', 'Home Goods']);
+      expect(response.total_spent).toBe(140);
+    });
+
+    it('are left out of spending by payee', async () => {
+      const response = JSON.parse((await SpendingByPayeeTool.execute({ sinceDate: '2024-03-01' }, mockApi as any)).content[0].text);
+      const names = response.payees.map((p: any) => p.name);
+
+      expect(names).not.toContain('Starting Balance');
+      expect(names).not.toContain('Reconciliation Balance Adjustment');
+      expect(names).not.toContain('Manual Balance Adjustment');
+      expect(response.payee_count).toBe(3);
+    });
+  });
+
   describe('SpendingByPayeeTool', () => {
     it('totals by payee, inheriting the parent payee for split children', async () => {
       const result = await SpendingByPayeeTool.execute({ sinceDate: '2024-03-01' }, mockApi as any);
@@ -217,6 +260,57 @@ describe('spending reports', () => {
 
       expect(response.month_count).toBe(1);
       expect(response.months[0].month).toBe('2024-03-01');
+    });
+
+    describe('around the current month', () => {
+      const running = [
+        { month: '2024-01-01', income: 500000, activity: -400000, budgeted: 450000, deleted: false },
+        { month: '2024-02-01', income: 500000, activity: -300000, budgeted: 500000, deleted: false },
+        // Mid-March: the paycheck is in, most of the spending is still to come.
+        { month: '2024-03-01', income: 500000, activity: -650000, budgeted: 500000, deleted: false },
+        // Money already assigned ahead, nothing spent yet.
+        { month: '2024-04-01', income: 0, activity: 0, budgeted: 200000, deleted: false },
+        { month: '2024-05-01', income: 0, activity: 0, budgeted: 100000, deleted: false },
+      ];
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2024-03-15T12:00:00Z'));
+        mockApi.months.getPlanMonths.mockResolvedValue({ data: { months: running } });
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('leaves out months after the current one and marks the current one partial', async () => {
+        const result = await CashFlowTool.execute({ months: 3 }, mockApi as any);
+        const response = JSON.parse(result.content[0].text);
+
+        expect(response.months.map((m: any) => m.month)).toEqual(['2024-01-01', '2024-02-01', '2024-03-01']);
+        expect(response.months[2].partial).toBe(true);
+        expect(response.months[0]).not.toHaveProperty('partial');
+      });
+
+      it('averages the full months only, while totals cover every month listed', async () => {
+        const result = await CashFlowTool.execute({ months: 3 }, mockApi as any);
+        const response = JSON.parse(result.content[0].text);
+
+        // January +100 and February +200; March's -150 so far is left out.
+        expect(response.average_monthly_net).toBe(150);
+        expect(response.average_months).toBe(2);
+        expect(response.net).toBe(150);
+        expect(response.month_count).toBe(3);
+      });
+
+      it('averages the current month when it is the only one in the window', async () => {
+        const result = await CashFlowTool.execute({ sinceDate: '2024-03-01' }, mockApi as any);
+        const response = JSON.parse(result.content[0].text);
+
+        expect(response.months.map((m: any) => m.month)).toEqual(['2024-03-01']);
+        expect(response.average_monthly_net).toBe(-150);
+        expect(response.average_months).toBe(1);
+      });
     });
 
     it('handles a budget with no months', async () => {

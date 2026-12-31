@@ -25,9 +25,15 @@ export function getErrorMessage(error: unknown): string {
     typeof error === 'object' &&
     error !== null &&
     'error' in error &&
-    typeof (error as any).error === 'object'
+    typeof (error as any).error === 'object' &&
+    (error as any).error !== null
   ) {
     const ynabError = (error as any).error;
+    // YNAB answers a bad token with a bare "Unauthorized" detail, which reads
+    // like a sign-in failure to the server's own client.
+    if (String(ynabError.id) === '401' || ynabError.name === 'unauthorized') {
+      return 'The YNAB API token was rejected (401 Unauthorized). Check that YNAB_API_TOKEN is a valid, unrevoked personal access token.';
+    }
     if (ynabError.detail) {
       return ynabError.detail;
     }

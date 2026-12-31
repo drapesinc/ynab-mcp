@@ -15,9 +15,28 @@ so anyone admitted through the sign-in reaches the
 deployer's YNAB account, money, and every plan available to that token—not
 their own YNAB account.
 `ynab_list_plans` lists all of those plans, and a caller-supplied `planId`
-overrides the optional `YNAB_PLAN_ID` default. That matters: the tool set
-includes create, update and delete, so an unauthenticated endpoint would let
-anyone who finds the URL rewrite those plans.
+overrides the optional `YNAB_PLAN_ID` default. That matters even read-only, the
+default since 0.11.0: an unauthenticated endpoint would let anyone who finds the
+URL read every transaction, balance and payee in those plans. With
+`YNAB_READ_ONLY` set to `"false"` the tool set also includes create, update and
+delete, and they could rewrite those plans.
+
+## Quickest: the Deploy to Cloudflare button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/calebl/ynab-mcp-server)
+
+The button copies this repository into your GitHub account, creates the
+`OAUTH_KV` namespace, asks for the four GitHub sign-in secrets, and deploys
+with GitHub sign-in in front and write tools off. You still make the YNAB token
+and the GitHub OAuth app yourself: [Deploy to Cloudflare in five
+steps](./docs/deploy-to-cloudflare.md) walks through it. Until all four
+secrets are set, the Worker refuses every sign-in, and its home page lists
+what is missing.
+
+The button reads `wrangler.toml` and `.dev.vars.example`. The rest of this
+page is the manual route, for Cloudflare Access sign-in and the optional
+extras. Its git-ignored `wrangler.jsonc` takes precedence over
+`wrangler.toml`, so the two routes don't collide.
 
 ## One-time setup
 
@@ -62,7 +81,9 @@ You get the exact hostname after the first `npm run deploy`; deploy once, then
 fill these in and update them if the name changes.
 
 Finally, set the GitHub secrets. Only the GitHub username stored in
-`ALLOWED_GITHUB_LOGIN` can complete sign-in.
+`ALLOWED_GITHUB_LOGIN` can complete sign-in. Until these three and
+`YNAB_API_TOKEN` (step 3) are all set, the Worker answers every request but
+its home page with a 500, and the home page lists what is missing.
 
 ```bash
 npx wrangler secret put ALLOWED_GITHUB_LOGIN
@@ -295,7 +316,7 @@ npm run deploy
 
 ## Add the connector in Claude
 
-1. claude.ai → Settings → Connectors → **Add custom connector**
+1. claude.ai → Customize → Connectors → **Add custom connector**
 2. Name: `YNAB`
 3. URL: `https://ynab-mcp-server.<your-subdomain>.workers.dev/mcp`, or your
    custom domain's `/mcp` if you serve the Worker there
@@ -595,7 +616,8 @@ service stays in shadow mode, and its tools stay available.
 npm run dev:worker
 ```
 
-Uses `.dev.vars` for secrets (git-ignored). The OAuth flow needs a real GitHub
+Uses `.dev.vars` for secrets (git-ignored); `.dev.vars.example` lists the
+ones GitHub sign-in needs. The OAuth flow needs a real GitHub
 app to complete end to end; without one you can still exercise the unauthorized
 paths and the OAuth metadata endpoints.
 
@@ -603,7 +625,7 @@ paths and the OAuth metadata endpoints.
 
 | Path | Purpose |
 | --- | --- |
-| `src/registry.ts` | The one tool list, shared by both entry points |
+| `src/registry.ts` | The one tool list, shared by every entry point: stdio, HTTP, this Worker and the public demo Worker |
 | `src/index.ts` | stdio entry (local Claude Code / Claude Desktop) |
 | `src/worker/index.ts` | Worker entry: GitHub OAuth or Cloudflare Access in front of the MCP handler |
 | `src/worker/mcp.ts` | Builds the MCP server and serves `/mcp` |
@@ -612,3 +634,5 @@ paths and the OAuth metadata endpoints.
 | `src/worker/github-handler.ts` | GitHub sign-in and the single-user gate |
 | `src/worker/access.ts` | Cloudflare Access mode: verifies the Access token in place of the GitHub sign-in |
 | `scripts/cloudflare-access.mjs` | Sets up the Cloudflare Access application (`npm run cf-access`) |
+| `wrangler.toml`, `.dev.vars.example` | What the Deploy to Cloudflare button deploys and asks for ([guide](./docs/deploy-to-cloudflare.md)) |
+| `wrangler.example.jsonc` | Template for the manual route's git-ignored `wrangler.jsonc` |

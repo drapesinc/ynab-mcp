@@ -1,0 +1,20 @@
+name: tmp lock
+on:
+  push:
+    branches: [claude/ws-security]
+permissions:
+  contents: write
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          set +e
+          npm update ws miniflare wrangler --package-lock-only --ignore-scripts
+          npm ls ws miniflare wrangler vite hono; git diff --stat; npm audit
+          npm ci && npm run test:run 2>&1 | tail -6 && npm run typecheck && npx wrangler deploy --dry-run 2>&1 | tail -5
+          git config user.name Claude; git config user.email noreply@anthropic.com
+          git add package-lock.json; git commit -qm "lock" ; git push

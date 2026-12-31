@@ -1,0 +1,39 @@
+name: tmp lock
+on:
+  push:
+    branches: [claude/npm-alerts]
+permissions:
+  contents: write
+jobs:
+  view:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          cat > v.mjs <<'J'
+          const P = `css-select css-what domutils domhandler svgo @svgr/plugin-svgo @svgr/webpack boolbase nth-check cheerio cheerio-select markdownlint-cli @wordpress/scripts eslint @eslint/config-array @typescript-eslint/typescript-estree micromark-extension-math copy-webpack-plugin css-minimizer-webpack-plugin terser-webpack-plugin rollup-plugin-terser serialize-javascript webpack-dev-server webpack-dev-middleware http-proxy-middleware sockjs websocket-driver faye-websocket moment moment-timezone html-webpack-plugin html-minifier-terser @docusaurus/core @docusaurus/bundler tinypool uuid parse5 parse5-htmlparser2-tree-adapter hast-util-raw hast-util-from-parse5 http-proxy-agent @tootallnate/once underscore jsonpath bfj resolve-url-loader postcss-svgo cssnano renderkid pretty-error react-big-calendar @pmmmwh/react-refresh-webpack-plugin @craco/craco js-yaml katex smol-toml minimatch ws react-scripts`.split(/\s+/);
+          const W = new Set(P);
+          await Promise.all(P.map(async (n) => {
+            const d = await (await fetch('https://registry.npmjs.org/' + n.replace('/', '%2f'))).json();
+            const vs = Object.keys(d.versions).filter((v) => !v.includes('-'));
+            const by = {}; for (const v of vs) { const [a, b] = v.split('.'); const k = a; if (!by[k] || cmp(v, by[k]) > 0) by[k] = v; }
+            const out = Object.entries(by).slice(-4).map(([k, v]) => { const m = d.versions[v]; const deps = Object.entries({ ...m.dependencies, ...m.peerDependencies }).filter(([a]) => W.has(a)).map(([a, b]) => a + '@' + b).join(' ');
+              return `   ${v} ${d.time[v].slice(0, 10)} type=${m.type || 'cjs'} req=${JSON.stringify(m.exports)?.includes('require')} node=${m.engines?.node || ''} ${m.deprecated ? 'DEPRECATED' : ''} | ${deps}`; });
+            console.log(`${n} latest=${d['dist-tags'].latest}\n${out.join('\n')}`);
+          }));
+          function cmp(a, b) { const x = a.split('.').map(Number), y = b.split('.').map(Number); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; }
+          J
+          node v.mjs
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          npm update hono vite --package-lock-only --ignore-scripts
+          git diff --stat; npm audit || true
+          npm ci && npm run test:run && npm run typecheck
+          git config user.name Claude; git config user.email noreply@anthropic.com
+          git add package-lock.json; git commit -qm "lock" ; git push
